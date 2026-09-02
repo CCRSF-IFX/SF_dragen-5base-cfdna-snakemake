@@ -1,0 +1,59 @@
+# Snakemake
+.snakemake/
+work/
+logs/
+results/
+
+# Real sequencing data
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+*.bam
+*.cram
+*.bai
+*.crai
+
+# DRAGEN outputs / large genomics files
+*.vcf.gz
+*.vcf
+*.bcf
+*.tbi
+*.csi
+
+# Reference data
+*.fa
+*.fasta
+*.fna
+*.dict
+*.amb
+*.ann
+*.bwt
+*.pac
+*.sa
+
+# Secrets / machine-specific configuration
+.env
+.env.*
+secrets/
+credentials/
+config/local*
+config/private*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*~
+*.swp
