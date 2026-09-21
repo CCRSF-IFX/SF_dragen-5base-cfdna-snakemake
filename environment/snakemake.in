@@ -1,0 +1,12 @@
+# Project-local workflow orchestration environment.
+# Compile with:
+#   uv pip compile environment/snakemake.in -o environment/snakemake.lock.txt
+# The project filesystem is mounted noexec, so install the locked environment
+# in a user-owned executable filesystem (no global profile changes):
+#   uv venv /home/USER/.venvs/dragen-5base-cfdna-snakemake --python 3.11
+#   uv pip install --python /home/USER/.venvs/dragen-5base-cfdna-snakemake/bin/python \
+#     -r environment/snakemake.lock.txt
+# Site PYTHONPATH entries can shadow locked packages; invoke with env -u PYTHONPATH.
+pip==26.0.1
+snakemake==9.26.1
+snakemake-executor-plugin-slurm==2.8.0

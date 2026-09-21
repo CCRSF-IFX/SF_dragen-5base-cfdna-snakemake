@@ -45,6 +45,11 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
 
 # R
 .Rhistory
@@ -57,3 +62,22 @@ venv/
 .DS_Store
 *~
 *.swp
+# Local project configuration
+config/config.yaml
+config/samples.csv
+profiles/slurm/config.yaml
+
+# Site-local legacy snapshots and run artifacts
+legacy/current_pipeline/
+legacy/job_scripts/
+docs/CODEX_*.md
+scripts/*.job
+scripts/*.pptx
+slurm-*.out
+*.snakemake.stats
+
+# Validation/runtime outputs
+results/
+logs/
+work/
+.snakemake/

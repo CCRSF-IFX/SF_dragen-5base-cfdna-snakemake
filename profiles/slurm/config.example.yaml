@@ -1,0 +1,30 @@
+# Copy to profiles/slurm/config.yaml and replace site-specific placeholders.
+# Requires Snakemake >= 8.6 and snakemake-executor-plugin-slurm.
+executor: slurm
+jobs: 50
+printshellcmds: true
+rerun-incomplete: true
+latency-wait: 60
+
+default-resources:
+  - mem_mb=4000
+  - runtime=60
+
+# One global token serializes access to a single DRAGEN appliance.
+resources:
+  - dragen=1
+
+set-resources:
+  dragen_5base_cfdna:
+    slurm_account: REPLACE_WITH_ACCOUNT
+    slurm_partition: REPLACE_WITH_DRAGEN_PARTITION
+    slurm_extra: "--exclusive"
+    nodes: 1
+    mem_mb: 500000
+    runtime: 7200
+  bam_to_uxm_pat:
+    slurm_account: REPLACE_WITH_ACCOUNT
+    slurm_partition: REPLACE_WITH_CPU_PARTITION
+  uxm_deconvolution:
+    slurm_account: REPLACE_WITH_ACCOUNT
+    slurm_partition: REPLACE_WITH_CPU_PARTITION

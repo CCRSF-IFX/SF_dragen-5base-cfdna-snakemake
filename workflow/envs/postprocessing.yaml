@@ -1,0 +1,12 @@
+name: dragen-5base-cfdna-postprocessing
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  - perl=5.32
+  - fastqc=0.12.1
+  - bcftools=1.21
+  - htslib=1.21
+  - samtools=1.21
+  - multiqc=1.30

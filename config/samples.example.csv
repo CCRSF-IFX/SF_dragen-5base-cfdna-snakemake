@@ -1,0 +1,2 @@
+RGID,RGSM,RGLB,RGPL,Lane,Read1File,Read2File
+example_rg1,example_sample,WGS,Illumina,1,/path/to/example_R1.fastq.gz,/path/to/example_R2.fastq.gz

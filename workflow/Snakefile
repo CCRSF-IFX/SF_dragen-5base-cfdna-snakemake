@@ -1,0 +1,1593 @@
+from pathlib import Path
+import copy
+import json
+import re
+import shlex
+import sys
+
+WORKFLOW_DIR = Path(workflow.basedir).resolve()
+REPO_ROOT = WORKFLOW_DIR.parent
+sys.path.insert(0, str(WORKFLOW_DIR / "lib"))
+
+# Keep machine/project-specific config local when config/config.yaml exists;
+# otherwise use the safe committed example for validation/scaffolding.
+LOCAL_CONFIG = REPO_ROOT / "config" / "config.yaml"
+EXAMPLE_CONFIG = REPO_ROOT / "config" / "config.example.yaml"
+CONFIGFILE = LOCAL_CONFIG if LOCAL_CONFIG.exists() else EXAMPLE_CONFIG
+configfile: str(CONFIGFILE)
+
+from dragen import build_dragen_command
+from fragmentomics import (
+    build_delfi_command,
+    build_end_motifs_command,
+    build_fragment_length_command,
+    build_wps_command,
+    resolve_fragmentomics_bam,
+    validate_fragmentomics_config,
+)
+from postprocessing import validate_delivery_config, validate_postprocessing_config
+from samples import load_fastq_list, write_sample_fastq_list
+from uxm import build_deconvolution_command, resolve_uxm_bam, validate_uxm_config
+
+
+def repo_path(value):
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    return str(path.resolve(strict=False))
+
+
+FASTQ_LIST = repo_path(config["samples"]["fastq_list"])
+OUTDIR = repo_path(config["project"]["outdir"])
+LOGDIR = repo_path(config["project"]["logdir"])
+WORKDIR = repo_path(config["project"]["workdir"])
+SAMPLES, FASTQ_ROWS = load_fastq_list(FASTQ_LIST, check_files=False)
+TEST_SAMPLE = config.get("testing", {}).get("sample")
+SAMPLE_WILDCARD = "(?:" + "|".join(re.escape(sample) for sample in SAMPLES) + ")"
+validate_uxm_config(
+    config, available_samples=SAMPLES, base_dir=REPO_ROOT, check_paths=False
+)
+UXM = copy.deepcopy(config["uxm"])
+UXM_ENABLED = UXM["enabled"]
+UXM_SAMPLES = UXM.get("samples") or SAMPLES
+UXM_DIR = f"{OUTDIR}/uxm"
+for section, keys in (
+    ("converter", ("script",)),
+    ("software", ("uxm_executable", "wgbs_tools_dir")),
+    ("resources", ("cpg_bed", "reference_fasta", "atlas")),
+    ("deconvolution", ("memoization_dir",)),
+):
+    for key in keys:
+        UXM[section][key] = repo_path(UXM[section][key])
+validate_fragmentomics_config(config, base_dir=REPO_ROOT, check_paths=False)
+FRAGMENTOMICS = copy.deepcopy(config["fragmentomics"])
+FRAGMENTOMICS_ENABLED = FRAGMENTOMICS["enabled"]
+FRAGMENTOMICS_DIR = f"{OUTDIR}/fragmentomics"
+
+for resource_name in (
+    "reference_fasta",
+    "reference_2bit",
+    "chrom_sizes",
+    "autosome_chrom_sizes",
+    "delfi_bins",
+    "blacklist",
+    "tss_bed",
+):
+    resource_value = FRAGMENTOMICS["resources"].get(resource_name)
+    if resource_value:
+        FRAGMENTOMICS["resources"][resource_name] = repo_path(resource_value)
+
+FRAGMENTOMICS_PARAMETERS = {
+    key: value
+    for key, value in FRAGMENTOMICS.items()
+    if key not in {"resources", "bam_inputs"}
+}
+validate_postprocessing_config(config, base_dir=REPO_ROOT, check_paths=False)
+validate_delivery_config(config, base_dir=REPO_ROOT, check_paths=False)
+POSTPROCESSING = copy.deepcopy(config["postprocessing"])
+POSTPROCESSING_ENABLED = POSTPROCESSING["enabled"]
+DELIVERY = copy.deepcopy(config["delivery"])
+DELIVERY_DIR = f"{OUTDIR}/delivery"
+DELIVERY_METADATA = DELIVERY["metadata"]
+DELIVERY_PROJECT = DELIVERY_METADATA.get("project_name") or "UNCONFIGURED_PROJECT"
+DELIVERY_RUN = DELIVERY_METADATA.get("run_name") or "UNCONFIGURED_RUN"
+DELIVERY_FLOWCELL = DELIVERY_METADATA.get("flowcell") or "UNCONFIGURED_FLOWCELL"
+DELIVERY_WORKSPACE = f"{WORKDIR}/delivery/{DELIVERY_PROJECT}"
+QC_DIR = f"{OUTDIR}/qc"
+ANNOTATION_DIR = f"{OUTDIR}/annotation"
+REPORT_DIR = f"{OUTDIR}/reports"
+
+if TEST_SAMPLE is not None and TEST_SAMPLE not in FASTQ_ROWS:
+    raise ValueError(
+        f"testing.sample {TEST_SAMPLE!r} is not present in the authoritative "
+        f"FASTQ manifest {FASTQ_LIST}"
+    )
+
+wildcard_constraints:
+    sample=SAMPLE_WILDCARD
+
+rule all:
+    input:
+        lambda wildcards: [f"{OUTDIR}/validation/inputs.ok.json"]
+        + ([f"{UXM_DIR}/uxm_deconvolution.csv"] if UXM_ENABLED else [])
+        + ([f"{FRAGMENTOMICS_DIR}/fragmentomics.all_samples.tsv"] if FRAGMENTOMICS_ENABLED else [])
+        + ([f"{REPORT_DIR}/cfdna_pipeline.all_samples.html"] if POSTPROCESSING_ENABLED else [])
+
+
+rule validate_inputs:
+    input:
+        fastq_list=FASTQ_LIST,
+    output:
+        report=f"{OUTDIR}/validation/inputs.ok.json",
+    log:
+        f"{LOGDIR}/validation/inputs.log",
+    run:
+        sys.path.insert(0, str(WORKFLOW_DIR / "scripts"))
+        from validate_inputs import validate
+
+        Path(log[0]).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            validate(config, input.fastq_list, output.report)
+        except Exception as exc:
+            Path(log[0]).write_text(str(exc) + "\n")
+            raise
+        else:
+            Path(log[0]).write_text(
+                f"Validated {len(SAMPLES)} sample(s) from {input.fastq_list}\n"
+            )
+
+
+# One independently schedulable DRAGEN job is created per sample wildcard.
+# The default target remains validation-only; dragen_test explicitly selects one
+# configured manifest sample for command inspection or a one-sample test.
+DRAGEN_OUTPUT_PATTERNS = [
+    f"{OUTDIR}/dragen/{{sample}}/{{sample}}_tumor.bam",
+    f"{OUTDIR}/dragen/{{sample}}/{{sample}}_tumor.bam.bai",
+    f"{OUTDIR}/dragen/{{sample}}/{{sample}}.mapping_metrics.csv",
+    f"{OUTDIR}/dragen/{{sample}}/{{sample}}.wgs_coverage_metrics.csv",
+]
+
+if config["analysis"]["methylation"]:
+    DRAGEN_OUTPUT_PATTERNS.extend(
+        [
+            # Tumor-fastq mode adds the `_tumor` suffix to alignment-derived
+            # BAM and cytosine report outputs while leaving summary metrics at
+            # the base prefix.
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}_tumor.CX_report.txt.gz",
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.methyl_metrics.csv",
+        ]
+    )
+
+if config["analysis"]["small_variants"]:
+    DRAGEN_OUTPUT_PATTERNS.extend(
+        [
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.hard-filtered.vcf.gz",
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.hard-filtered.vcf.gz.tbi",
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.vc_metrics.csv",
+        ]
+    )
+
+if config["analysis"]["cnv"]:
+    DRAGEN_OUTPUT_PATTERNS.extend(
+        [
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.cnv.vcf.gz",
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.cnv.vcf.gz.tbi",
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.cnv_metrics.csv",
+        ]
+    )
+
+if config["analysis"]["sv"]:
+    DRAGEN_OUTPUT_PATTERNS.extend(
+        [
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.sv.vcf.gz",
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.sv.vcf.gz.tbi",
+            f"{OUTDIR}/dragen/{{sample}}/{{sample}}.sv_metrics.csv",
+        ]
+    )
+
+
+def dragen_outputs_for_sample(sample):
+    if sample is None:
+        raise ValueError(
+            "testing.sample must name one sample from the authoritative FASTQ manifest"
+        )
+    return [pattern.format(sample=sample) for pattern in DRAGEN_OUTPUT_PATTERNS]
+
+
+def dragen_command(wildcards, input):
+    output_dir = f"{OUTDIR}/dragen/{wildcards.sample}"
+    intermediate_dir = (
+        Path(config["dragen"]["intermediate_dir"]).expanduser() / wildcards.sample
+    )
+    return build_dragen_command(
+        config,
+        sample=wildcards.sample,
+        fastq_list=input.fastq_list,
+        output_dir=output_dir,
+        intermediate_dir=intermediate_dir,
+    )
+
+
+rule write_sample_fastq_list:
+    input:
+        source=FASTQ_LIST,
+    output:
+        f"{WORKDIR}/fastq_lists/{{sample}}.csv",
+    log:
+        f"{LOGDIR}/fastq_lists/{{sample}}.log",
+    run:
+        Path(log[0]).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            write_sample_fastq_list(wildcards.sample, FASTQ_ROWS, output[0])
+        except Exception as exc:
+            Path(log[0]).write_text(str(exc) + "\n")
+            raise
+        else:
+            Path(log[0]).write_text(
+                f"Wrote {len(FASTQ_ROWS[wildcards.sample])} FASTQ row(s) "
+                f"for {wildcards.sample}\n"
+            )
+
+
+rule dragen_5base_cfdna:
+    input:
+        validated=rules.validate_inputs.output.report,
+        fastq_list=rules.write_sample_fastq_list.output,
+    output:
+        DRAGEN_OUTPUT_PATTERNS,
+    log:
+        stdout=f"{LOGDIR}/dragen/{{sample}}.stdout.log",
+        stderr=f"{LOGDIR}/dragen/{{sample}}.stderr.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/dragen/{{sample}}.tsv",
+    threads:
+        1
+    resources:
+        dragen=1
+    params:
+        command=dragen_command,
+        enabled=str(config["execution"]["enable_dragen"]).lower(),
+        output_dir=lambda wildcards: f"{OUTDIR}/dragen/{wildcards.sample}",
+        intermediate_root=str(
+            Path(config["dragen"]["intermediate_dir"]).expanduser()
+        ),
+        intermediate_dir=lambda wildcards: str(
+            Path(config["dragen"]["intermediate_dir"]).expanduser()
+            / wildcards.sample
+        ),
+        log_dir=f"{LOGDIR}/dragen",
+        benchmark_dir=f"{LOGDIR}/benchmarks/dragen",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then
+            echo "DRAGEN execution is disabled; enable it only for an authorized run." >&2
+            exit 2
+        fi
+        if [[ ! -d {params.intermediate_root:q} ]]; then
+            echo "DRAGEN intermediate root does not exist: {params.intermediate_root}" >&2
+            exit 2
+        fi
+        if [[ ! -w {params.intermediate_root:q} ]]; then
+            echo "DRAGEN intermediate root is not writable: {params.intermediate_root}" >&2
+            exit 2
+        fi
+        if [[ -e {params.intermediate_dir:q} && ! -d {params.intermediate_dir:q} ]]; then
+            echo "DRAGEN sample intermediate path exists but is not a directory: {params.intermediate_dir}" >&2
+            exit 2
+        fi
+        if [[ ! -d {params.intermediate_dir:q} ]]; then
+            mkdir -- {params.intermediate_dir:q}
+        fi
+        if [[ ! -w {params.intermediate_dir:q} ]]; then
+            echo "DRAGEN sample intermediate directory is not writable: {params.intermediate_dir}" >&2
+            exit 2
+        fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        {params.command} 1> {log.stdout:q} 2> {log.stderr:q}
+        """
+
+
+rule dragen_test:
+    input:
+        lambda wildcards: dragen_outputs_for_sample(TEST_SAMPLE)
+
+
+def uxm_bam_paths(sample):
+    bam, bai = resolve_uxm_bam(config, sample, OUTDIR)
+    return repo_path(bam), repo_path(bai)
+
+
+def uxm_cpg_index():
+    cpg_bed = UXM["resources"]["cpg_bed"]
+    for suffix in (".csi", ".tbi"):
+        candidate = cpg_bed + suffix
+        if Path(candidate).is_file():
+            return candidate
+    return cpg_bed + ".csi"
+
+
+def uxm_deconvolution_command(wildcards, input, output, threads):
+    return build_deconvolution_command(
+        UXM, list(input.pats), output.proportions, threads
+    )
+
+
+# The converter is one independently schedulable job per biological sample.
+# It is DRAGEN-XM/XG aware and replaces wgbs_tools' Bismark-specific bam2pat.
+rule bam_to_uxm_pat:
+    input:
+        bam=lambda wildcards: uxm_bam_paths(wildcards.sample)[0],
+        bai=lambda wildcards: uxm_bam_paths(wildcards.sample)[1],
+        cpg_bed=UXM["resources"]["cpg_bed"],
+        cpg_index=uxm_cpg_index(),
+        reference=UXM["resources"]["reference_fasta"],
+        reference_index=UXM["resources"]["reference_fasta"] + ".fai",
+    output:
+        pat=f"{UXM_DIR}/pat/{{sample}}.pat.gz",
+        index=f"{UXM_DIR}/pat/{{sample}}.pat.gz.csi",
+    log:
+        f"{LOGDIR}/uxm/{{sample}}/bam_to_pat.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/uxm/{{sample}}/bam_to_pat.tsv",
+    conda:
+        "envs/uxm.yaml"
+    threads: 1
+    resources:
+        mem_mb=65536,
+        runtime=5760,
+    params:
+        script=UXM["converter"]["script"],
+        mapq=UXM["converter"]["mapq"],
+        exclude_flags=UXM["converter"]["exclude_flags"],
+        min_cpg=UXM["converter"]["min_cpg"],
+        enabled=str(UXM_ENABLED).lower(),
+        output_dir=f"{UXM_DIR}/pat",
+        log_dir=lambda wildcards: f"{LOGDIR}/uxm/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/uxm/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then
+            echo "UXM tissue-of-origin analysis is disabled in configuration." >&2
+            exit 2
+        fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        python {params.script:q} --input-bam {input.bam:q} \
+          --cpg-bed {input.cpg_bed:q} --reference-fasta {input.reference:q} \
+          --output-pat {output.pat:q} --mapq {params.mapq} \
+          --exclude-flags {params.exclude_flags} --min-cpg {params.min_cpg} \
+          > {log:q} 2>&1
+        test -s {output.pat:q}
+        test -s {output.index:q}
+        """
+
+
+# UXM jointly deconvolves the explicitly configured PAT cohort and returns one
+# tissue/cell-type proportion column per sample. It consumes no pairing metadata.
+rule uxm_deconvolution:
+    input:
+        pats=expand(f"{UXM_DIR}/pat/{{sample}}.pat.gz", sample=UXM_SAMPLES),
+        indexes=expand(f"{UXM_DIR}/pat/{{sample}}.pat.gz.csi", sample=UXM_SAMPLES),
+        atlas=UXM["resources"]["atlas"],
+    output:
+        proportions=f"{UXM_DIR}/uxm_deconvolution.csv",
+        validation=f"{UXM_DIR}/uxm_deconvolution.validation.json",
+    log:
+        f"{LOGDIR}/uxm/deconvolution.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/uxm/deconvolution.tsv",
+    conda:
+        "envs/uxm.yaml"
+    threads:
+        UXM["deconvolution"]["threads"]
+    resources:
+        mem_mb=131072,
+        runtime=5760,
+    params:
+        command=uxm_deconvolution_command,
+        validator=str(WORKFLOW_DIR / "scripts" / "validate_uxm_output.py"),
+        wgbs_tools_dir=UXM["software"]["wgbs_tools_dir"],
+        memoization_dir=UXM["deconvolution"]["memoization_dir"],
+        enabled=str(UXM_ENABLED).lower(),
+        output_dir=UXM_DIR,
+        log_dir=f"{LOGDIR}/uxm",
+        benchmark_dir=f"{LOGDIR}/benchmarks/uxm",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then
+            echo "UXM tissue-of-origin analysis is disabled in configuration." >&2
+            exit 2
+        fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} \
+          {params.benchmark_dir:q} {params.memoization_dir:q}
+        export PATH={params.wgbs_tools_dir:q}:$PATH
+        {params.command} > {log:q} 2>&1
+        python {params.validator:q} --input {output.proportions:q} \
+          --output {output.validation:q} >> {log:q} 2>&1
+        """
+
+
+def fragmentomics_bam_paths(sample):
+    bam, bai = resolve_fragmentomics_bam(config, sample, OUTDIR)
+    return repo_path(bam), repo_path(bai)
+
+
+def fragmentomics_metric_summaries(wildcards):
+    sample_dir = f"{FRAGMENTOMICS_DIR}/{wildcards.sample}"
+    summaries = []
+    if FRAGMENTOMICS["fragment_length"]["enabled"]:
+        summaries.append(f"{sample_dir}/fragment_length/fragment_length.summary.tsv")
+    if FRAGMENTOMICS["delfi"]["enabled"]:
+        summaries.append(f"{sample_dir}/delfi/delfi.summary.tsv")
+    if FRAGMENTOMICS["end_motifs"]["enabled"]:
+        summaries.append(f"{sample_dir}/end_motifs/end_motifs.summary.tsv")
+    return summaries
+
+
+def fragmentomics_wps_inputs(wildcards):
+    if FRAGMENTOMICS["wps"]["enabled"]:
+        return [f"{FRAGMENTOMICS_DIR}/{wildcards.sample}/wps/tss.wps.bw"]
+    return []
+
+
+def fragmentomics_test_outputs(sample):
+    if sample is None:
+        raise ValueError(
+            "testing.sample must name one sample from the authoritative FASTQ manifest"
+        )
+    return [
+        f"{FRAGMENTOMICS_DIR}/{sample}/fragmentomics.summary.tsv",
+        f"{FRAGMENTOMICS_DIR}/{sample}/fragmentomics.provenance.json",
+    ]
+
+
+rule validate_fragmentomics_bam:
+    input:
+        bam=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[0],
+        bai=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[1],
+        chrom_sizes=FRAGMENTOMICS["resources"]["chrom_sizes"],
+    output:
+        report=f"{FRAGMENTOMICS_DIR}/{{sample}}/validation/bam.ok.json",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/validate_bam.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/validate_bam.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "validate_fragmentomics_bam.py"),
+        output_dir=lambda wildcards: f"{FRAGMENTOMICS_DIR}/{wildcards.sample}/validation",
+        log_dir=lambda wildcards: f"{LOGDIR}/fragmentomics/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/fragmentomics/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        python {params.script:q} \
+          --bam {input.bam:q} --bai {input.bai:q} \
+          --chrom-sizes {input.chrom_sizes:q} --sample {wildcards.sample:q} \
+          --output {output.report:q} > {log:q} 2>&1
+        """
+
+
+rule fragment_length:
+    input:
+        bam=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[0],
+        bai=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[1],
+        validated=rules.validate_fragmentomics_bam.output.report,
+        reference=FRAGMENTOMICS["resources"]["reference_fasta"],
+    output:
+        histogram=f"{FRAGMENTOMICS_DIR}/{{sample}}/fragment_length/fragment_length.tsv.gz",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/fragment_length.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/fragment_length.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=8192,
+        runtime=240,
+    params:
+        command=lambda wildcards, input, output: build_fragment_length_command(
+            FRAGMENTOMICS, bam=input.bam, output=output.histogram
+        ),
+        enabled=str(FRAGMENTOMICS_ENABLED and FRAGMENTOMICS["fragment_length"]["enabled"]).lower(),
+        output_dir=lambda wildcards: f"{FRAGMENTOMICS_DIR}/{wildcards.sample}/fragment_length",
+        log_dir=lambda wildcards: f"{LOGDIR}/fragmentomics/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/fragmentomics/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then
+            echo "Fragment-length execution is disabled in configuration." >&2
+            exit 2
+        fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        {params.command} > {log:q} 2>&1
+        """
+
+
+rule summarize_fragment_length:
+    input:
+        histogram=rules.fragment_length.output.histogram,
+    output:
+        summary=f"{FRAGMENTOMICS_DIR}/{{sample}}/fragment_length/fragment_length.summary.tsv",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/summarize_fragment_length.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/summarize_fragment_length.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "summarize_fragment_length.py"),
+    shell:
+        "python {params.script:q} --histogram {input.histogram:q} "
+        "--output {output.summary:q} > {log:q} 2>&1"
+
+
+rule delfi:
+    input:
+        bam=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[0],
+        bai=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[1],
+        validated=rules.validate_fragmentomics_bam.output.report,
+        reference=FRAGMENTOMICS["resources"]["reference_fasta"],
+        chrom_sizes=FRAGMENTOMICS["resources"]["autosome_chrom_sizes"],
+        bins=FRAGMENTOMICS["resources"]["delfi_bins"],
+        blacklist=FRAGMENTOMICS["resources"]["blacklist"],
+    output:
+        regions=f"{FRAGMENTOMICS_DIR}/{{sample}}/delfi/delfi.bed.gz",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/delfi.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/delfi.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        4
+    resources:
+        mem_mb=32768,
+        runtime=1440,
+    params:
+        command=lambda wildcards, input, output, threads: build_delfi_command(
+            FRAGMENTOMICS, bam=input.bam, output=output.regions, threads=threads
+        ),
+        enabled=str(FRAGMENTOMICS_ENABLED and FRAGMENTOMICS["delfi"]["enabled"]).lower(),
+        output_dir=lambda wildcards: f"{FRAGMENTOMICS_DIR}/{wildcards.sample}/delfi",
+        log_dir=lambda wildcards: f"{LOGDIR}/fragmentomics/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/fragmentomics/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then
+            echo "DELFI execution is disabled in configuration." >&2
+            exit 2
+        fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        {params.command} > {log:q} 2>&1
+        """
+
+
+rule summarize_delfi:
+    input:
+        regions=rules.delfi.output.regions,
+    output:
+        summary=f"{FRAGMENTOMICS_DIR}/{{sample}}/delfi/delfi.summary.tsv",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/summarize_delfi.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/summarize_delfi.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=4096,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "summarize_delfi.py"),
+    shell:
+        "python {params.script:q} --delfi {input.regions:q} "
+        "--output {output.summary:q} > {log:q} 2>&1"
+
+
+rule end_motifs:
+    input:
+        bam=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[0],
+        bai=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[1],
+        validated=rules.validate_fragmentomics_bam.output.report,
+        reference=FRAGMENTOMICS["resources"].get("reference_2bit")
+        or FRAGMENTOMICS["resources"]["reference_fasta"],
+    output:
+        motifs=f"{FRAGMENTOMICS_DIR}/{{sample}}/end_motifs/end_motifs.4mer.tsv",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/end_motifs.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/end_motifs.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        4
+    resources:
+        mem_mb=24576,
+        runtime=1440,
+    params:
+        command=lambda wildcards, input, output, threads: build_end_motifs_command(
+            FRAGMENTOMICS, bam=input.bam, output=output.motifs, threads=threads
+        ),
+        enabled=str(FRAGMENTOMICS_ENABLED and FRAGMENTOMICS["end_motifs"]["enabled"]).lower(),
+        output_dir=lambda wildcards: f"{FRAGMENTOMICS_DIR}/{wildcards.sample}/end_motifs",
+        log_dir=lambda wildcards: f"{LOGDIR}/fragmentomics/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/fragmentomics/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then
+            echo "End-motif execution is disabled in configuration." >&2
+            exit 2
+        fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        {params.command} > {log:q} 2>&1
+        """
+
+
+rule motif_diversity:
+    input:
+        motifs=rules.end_motifs.output.motifs,
+    output:
+        mds=f"{FRAGMENTOMICS_DIR}/{{sample}}/end_motifs/motif_diversity.tsv",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/motif_diversity.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/motif_diversity.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        executable=FRAGMENTOMICS["software"]["executable"],
+    shell:
+        "{params.executable:q} mds {input.motifs:q} > {output.mds:q} 2> {log:q}"
+
+
+rule summarize_end_motifs:
+    input:
+        motifs=rules.end_motifs.output.motifs,
+        mds=rules.motif_diversity.output.mds,
+    output:
+        summary=f"{FRAGMENTOMICS_DIR}/{{sample}}/end_motifs/end_motifs.summary.tsv",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/summarize_end_motifs.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/summarize_end_motifs.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "summarize_motifs.py"),
+    shell:
+        "python {params.script:q} --motifs {input.motifs:q} --mds {input.mds:q} "
+        "--output {output.summary:q} > {log:q} 2>&1"
+
+
+rule wps:
+    input:
+        bam=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[0],
+        bai=lambda wildcards: fragmentomics_bam_paths(wildcards.sample)[1],
+        validated=rules.validate_fragmentomics_bam.output.report,
+        reference=FRAGMENTOMICS["resources"]["reference_fasta"],
+        chrom_sizes=FRAGMENTOMICS["resources"]["chrom_sizes"],
+        regions=FRAGMENTOMICS["resources"]["tss_bed"],
+    output:
+        bigwig=f"{FRAGMENTOMICS_DIR}/{{sample}}/wps/tss.wps.bw",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/wps.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/wps.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        4
+    resources:
+        mem_mb=24576,
+        runtime=1440,
+    params:
+        command=lambda wildcards, input, output, threads: build_wps_command(
+            FRAGMENTOMICS, bam=input.bam, output=output.bigwig, threads=threads
+        ),
+        enabled=str(FRAGMENTOMICS_ENABLED and FRAGMENTOMICS["wps"]["enabled"]).lower(),
+        output_dir=lambda wildcards: f"{FRAGMENTOMICS_DIR}/{wildcards.sample}/wps",
+        log_dir=lambda wildcards: f"{LOGDIR}/fragmentomics/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/fragmentomics/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then
+            echo "WPS execution is disabled in configuration." >&2
+            exit 2
+        fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        {params.command} > {log:q} 2>&1
+        """
+
+
+rule fragmentomics_summary:
+    input:
+        validation=rules.validate_fragmentomics_bam.output.report,
+        metrics=fragmentomics_metric_summaries,
+        wps=fragmentomics_wps_inputs,
+    output:
+        summary=f"{FRAGMENTOMICS_DIR}/{{sample}}/fragmentomics.summary.tsv",
+        provenance=f"{FRAGMENTOMICS_DIR}/{{sample}}/fragmentomics.provenance.json",
+    log:
+        f"{LOGDIR}/fragmentomics/{{sample}}/fragmentomics_summary.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/{{sample}}/fragmentomics_summary.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "summarize_fragmentomics.py"),
+        summary_args=lambda wildcards, input: " ".join(
+            f"--summary {shlex.quote(str(path))}" for path in input.metrics
+        ),
+        parameters_json=json.dumps(FRAGMENTOMICS_PARAMETERS, separators=(",", ":")),
+        resources_json=json.dumps(FRAGMENTOMICS["resources"], separators=(",", ":")),
+        version=FRAGMENTOMICS["software"]["version"],
+        repository=lambda wildcards: str(REPO_ROOT),
+    shell:
+        "python {params.script:q} --sample {wildcards.sample:q} "
+        "--bam-validation {input.validation:q} {params.summary_args} "
+        "--parameters-json {params.parameters_json:q} --resources-json {params.resources_json:q} "
+        "--finaletoolkit-version {params.version:q} --repository {params.repository:q} "
+        "--output-summary {output.summary:q} --output-provenance {output.provenance:q} "
+        "> {log:q} 2>&1"
+
+
+rule fragmentomics_all_samples:
+    input:
+        expand(f"{FRAGMENTOMICS_DIR}/{{sample}}/fragmentomics.summary.tsv", sample=SAMPLES),
+    output:
+        f"{FRAGMENTOMICS_DIR}/fragmentomics.all_samples.tsv",
+    log:
+        f"{LOGDIR}/fragmentomics/aggregate.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/fragmentomics/aggregate.tsv",
+    conda:
+        "envs/fragmentomics.yaml"
+    threads:
+        1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "aggregate_fragmentomics.py"),
+    shell:
+        "python {params.script:q} --output {output:q} {input:q} > {log:q} 2>&1"
+
+
+rule fragmentomics_test:
+    input:
+        lambda wildcards: fragmentomics_test_outputs(TEST_SAMPLE)
+
+
+def dragen_metric_paths(wildcards):
+    base = f"{OUTDIR}/dragen/{wildcards.sample}/{wildcards.sample}"
+    paths = [f"{base}.mapping_metrics.csv", f"{base}.wgs_coverage_metrics.csv"]
+    if config["analysis"]["methylation"]:
+        paths.append(f"{base}.methyl_metrics.csv")
+    if config["analysis"]["small_variants"]:
+        paths.append(f"{base}.vc_metrics.csv")
+    if config["analysis"]["cnv"]:
+        paths.append(f"{base}.cnv_metrics.csv")
+    if config["analysis"]["sv"]:
+        paths.append(f"{base}.sv_metrics.csv")
+    return paths
+
+
+def report_annotation_input(wildcards):
+    if POSTPROCESSING["annotation"]["enabled"]:
+        return [f"{ANNOTATION_DIR}/{wildcards.sample}/{wildcards.sample}.pass.summary.tsv"]
+    return []
+
+
+def report_multiqc_input(wildcards):
+    if POSTPROCESSING["multiqc"]["enabled"]:
+        return [f"{QC_DIR}/{wildcards.sample}/multiqc.html"]
+    return []
+
+
+def report_fragmentomics_input(wildcards):
+    if (
+        POSTPROCESSING["report"]["include_fragmentomics_when_enabled"]
+        and FRAGMENTOMICS_ENABLED
+    ):
+        return [f"{FRAGMENTOMICS_DIR}/{wildcards.sample}/fragmentomics.summary.tsv"]
+    return []
+
+
+def annotation_vcf_input(wildcards):
+    if POSTPROCESSING["annotation"]["backend"] == "vep98":
+        base = f"{ANNOTATION_DIR}/{wildcards.sample}/{wildcards.sample}.hard-filtered.vep.vcf.gz"
+    else:
+        base = f"{OUTDIR}/dragen/{wildcards.sample}/{wildcards.sample}.hard-filtered.vcf.gz"
+    return {"vcf": base, "index": base + ".tbi"}
+
+
+def report_maf_input(wildcards):
+    if POSTPROCESSING["vcf2maf"]["enabled"]:
+        return [f"{ANNOTATION_DIR}/{wildcards.sample}/{wildcards.sample}.hard-filtered.vep.maf"]
+    return []
+
+
+def report_damage_input(wildcards):
+    if POSTPROCESSING["dna_damage"]["enabled"]:
+        return [f"{QC_DIR}/{wildcards.sample}/{wildcards.sample}.damage_estimate.tsv"]
+    return []
+
+
+def delivery_path(name):
+    value = DELIVERY_METADATA.get(name)
+    return repo_path(value) if value else f"{WORKDIR}/delivery/UNCONFIGURED_{name}"
+
+
+def delivery_targets(wildcards=None):
+    targets = []
+    if DELIVERY["institutional_report"]:
+        targets.extend(
+            [
+                f"{DELIVERY_DIR}/{DELIVERY_PROJECT}_{DELIVERY_FLOWCELL}_dragen.xlsx",
+                f"{DELIVERY_DIR}/{DELIVERY_PROJECT}_{DELIVERY_FLOWCELL}_dragen.docx",
+            ]
+        )
+    if DELIVERY["dme_registration"]:
+        targets.append(f"{DELIVERY_DIR}/dme_registration.complete.txt")
+    if DELIVERY["archive_copy"]:
+        targets.append(f"{DELIVERY_DIR}/archive_copy.complete.txt")
+    if DELIVERY["email"]:
+        targets.append(f"{DELIVERY_DIR}/email.complete.txt")
+    return targets
+
+
+def postprocessing_test_outputs(sample):
+    if sample is None:
+        raise ValueError("testing.sample must name one sample from the authoritative FASTQ manifest")
+    return [
+        f"{REPORT_DIR}/{sample}/cfdna_pipeline.summary.tsv",
+        f"{REPORT_DIR}/{sample}/cfdna_pipeline.report.html",
+    ]
+
+
+rule fastqc_raw:
+    input:
+        fastq_list=rules.write_sample_fastq_list.output,
+    output:
+        directory=directory(f"{QC_DIR}/{{sample}}/fastqc"),
+        manifest=f"{QC_DIR}/{{sample}}/fastqc.outputs.tsv",
+    log:
+        f"{LOGDIR}/qc/{{sample}}/fastqc.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/qc/{{sample}}/fastqc.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads:
+        4
+    resources:
+        mem_mb=8192,
+        runtime=480,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "run_fastqc.py"),
+        executable=POSTPROCESSING["software"]["fastqc"],
+        kmers=POSTPROCESSING["fastqc"]["kmers"],
+        enabled=str(POSTPROCESSING_ENABLED and POSTPROCESSING["fastqc"]["enabled"]).lower(),
+        log_dir=lambda wildcards: f"{LOGDIR}/qc/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/qc/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "FastQC is disabled." >&2; exit 2; fi
+        mkdir -p {params.log_dir:q} {params.benchmark_dir:q}
+        python {params.script:q} --fastq-list {input.fastq_list:q} --sample {wildcards.sample:q} \
+          --fastqc {params.executable:q} --threads {threads} --kmers {params.kmers} \
+          --output-dir {output.directory:q} --output-manifest {output.manifest:q} \
+          > {log:q} 2>&1
+        """
+
+
+rule summarize_dragen_qc:
+    input:
+        metrics=dragen_metric_paths,
+    output:
+        f"{QC_DIR}/{{sample}}/dragen.metrics.tsv",
+    log:
+        f"{LOGDIR}/qc/{{sample}}/summarize_dragen.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/qc/{{sample}}/summarize_dragen.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "summarize_dragen_metrics.py"),
+        metric_args=lambda wildcards, input: " ".join(
+            f"--metric-file {shlex.quote(str(path))}" for path in input.metrics
+        ),
+    shell:
+        "python {params.script:q} --sample {wildcards.sample:q} {params.metric_args} "
+        "--output {output:q} > {log:q} 2>&1"
+
+
+rule vep98_annotate:
+    input:
+        vcf=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.hard-filtered.vcf.gz",
+        index=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.hard-filtered.vcf.gz.tbi",
+    output:
+        f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.vep.vcf",
+    log:
+        f"{LOGDIR}/annotation/{{sample}}/vep98.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/annotation/{{sample}}/vep98.tsv",
+    threads: 4
+    resources:
+        mem_mb=32768,
+        runtime=2880,
+    params:
+        enabled=str(POSTPROCESSING_ENABLED and POSTPROCESSING["annotation"]["enabled"] and POSTPROCESSING["annotation"]["backend"] == "vep98").lower(),
+        executable=POSTPROCESSING["software"]["vep"],
+        path_prefix=POSTPROCESSING["annotation"]["vep98"]["path_prefix"],
+        cache=repo_path(POSTPROCESSING["annotation"]["vep98"]["cache_dir"]),
+        fasta=repo_path(POSTPROCESSING["annotation"]["vep98"]["fasta"]),
+        species=POSTPROCESSING["annotation"]["vep98"]["species"],
+        assembly=POSTPROCESSING["annotation"]["vep98"]["assembly"],
+        cache_version=POSTPROCESSING["annotation"]["vep98"]["cache_version"],
+        output_dir=lambda wildcards: f"{ANNOTATION_DIR}/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "VEP 98 annotation is disabled." >&2; exit 2; fi
+        mkdir -p {params.output_dir:q}
+        export PATH={params.path_prefix:q}:$PATH
+        {params.executable:q} --offline --force_overwrite --everything --hgvs --hgvsg \
+          --check_existing --fork {threads} --cache --cache_version {params.cache_version} \
+          --dir_cache {params.cache:q} --species {params.species:q} --assembly {params.assembly:q} \
+          --fasta {params.fasta:q} --vcf --input_file {input.vcf:q} --output_file {output:q} \
+          > {log:q} 2>&1
+        """
+
+
+rule compress_vep98_vcf:
+    input:
+        rules.vep98_annotate.output,
+    output:
+        vcf=f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.vep.vcf.gz",
+        index=f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.vep.vcf.gz.tbi",
+    log:
+        f"{LOGDIR}/annotation/{{sample}}/compress_vep98.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/annotation/{{sample}}/compress_vep98.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=4096,
+        runtime=120,
+    params:
+        bgzip=POSTPROCESSING["software"]["bgzip"],
+        tabix=POSTPROCESSING["software"]["tabix"],
+    shell:
+        "{params.bgzip:q} --stdout {input:q} > {output.vcf:q} 2> {log:q} && "
+        "{params.tabix:q} --force --preset vcf {output.vcf:q} >> {log:q} 2>&1"
+
+
+rule vcf2maf_tumor_only:
+    input:
+        vcf=rules.vep98_annotate.output,
+    output:
+        f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.vep.maf",
+    log:
+        f"{LOGDIR}/annotation/{{sample}}/vcf2maf.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/annotation/{{sample}}/vcf2maf.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=8192,
+        runtime=480,
+    params:
+        enabled=str(POSTPROCESSING_ENABLED and POSTPROCESSING["vcf2maf"]["enabled"]).lower(),
+        executable=POSTPROCESSING["software"]["vcf2maf"],
+        fasta=repo_path(POSTPROCESSING["annotation"]["vep98"]["fasta"]),
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "vcf2maf is disabled." >&2; exit 2; fi
+        perl {params.executable:q} --input-vcf {input.vcf:q} --output-maf {output:q} \
+          --ref-fasta {params.fasta:q} --tumor-id {wildcards.sample:q} \
+          --vcf-tumor-id {wildcards.sample:q} --filter-vcf "" --inhibit-vep \
+          --ncbi-build GRCh38 > {log:q} 2>&1
+        """
+
+
+rule select_annotated_pass_variants:
+    input:
+        unpack(annotation_vcf_input),
+    output:
+        vcf=f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.pass.vcf.gz",
+        index=f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.pass.vcf.gz.tbi",
+    log:
+        f"{LOGDIR}/annotation/{{sample}}/select_pass.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/annotation/{{sample}}/select_pass.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=4096,
+        runtime=120,
+    params:
+        bcftools=POSTPROCESSING["software"]["bcftools"],
+        tabix=POSTPROCESSING["software"]["tabix"],
+        filter=POSTPROCESSING["annotation"]["pass_filter"],
+        enabled=str(POSTPROCESSING_ENABLED and POSTPROCESSING["annotation"]["enabled"] and config["analysis"]["annotation"]).lower(),
+        output_dir=lambda wildcards: f"{ANNOTATION_DIR}/{wildcards.sample}",
+        log_dir=lambda wildcards: f"{LOGDIR}/annotation/{wildcards.sample}",
+        benchmark_dir=lambda wildcards: f"{LOGDIR}/benchmarks/annotation/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "Annotated PASS selection is disabled." >&2; exit 2; fi
+        mkdir -p {params.output_dir:q} {params.log_dir:q} {params.benchmark_dir:q}
+        {params.bcftools:q} view --apply-filters {params.filter:q} --output-type z \
+          --output {output.vcf:q} {input.vcf:q} > {log:q} 2>&1
+        {params.tabix:q} --force --preset vcf {output.vcf:q} >> {log:q} 2>&1
+        """
+
+
+rule summarize_annotated_variants:
+    input:
+        vcf=rules.select_annotated_pass_variants.output.vcf,
+        index=rules.select_annotated_pass_variants.output.index,
+    output:
+        f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.pass.summary.tsv",
+    log:
+        f"{LOGDIR}/annotation/{{sample}}/summarize_pass.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/annotation/{{sample}}/summarize_pass.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=60,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "summarize_vcf.py"),
+    shell:
+        "python {params.script:q} --sample {wildcards.sample:q} --vcf {input.vcf:q} "
+        "--output {output:q} > {log:q} 2>&1"
+
+
+rule dna_damage_subsample_bam:
+    input:
+        bam=f"{OUTDIR}/dragen/{{sample}}/{{sample}}_tumor.bam",
+        bai=f"{OUTDIR}/dragen/{{sample}}/{{sample}}_tumor.bam.bai",
+    output:
+        temp(f"{WORKDIR}/dna_damage/{{sample}}/{{sample}}.subsample.bam"),
+    log:
+        f"{LOGDIR}/qc/{{sample}}/dna_damage_subsample.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/qc/{{sample}}/dna_damage_subsample.tsv",
+    threads: 4
+    resources:
+        mem_mb=65536,
+        runtime=2880,
+    params:
+        enabled=str(POSTPROCESSING_ENABLED and POSTPROCESSING["dna_damage"]["enabled"]).lower(),
+        executable=POSTPROCESSING["software"]["bbtools_reformat"],
+        reference=repo_path(POSTPROCESSING["dna_damage"]["reference_fasta"]),
+        sample_reads=POSTPROCESSING["dna_damage"]["sample_reads"],
+        output_dir=lambda wildcards: f"{WORKDIR}/dna_damage/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "DNA-damage estimation is disabled." >&2; exit 2; fi
+        mkdir -p {params.output_dir:q}
+        {params.executable:q} -Xmx60g in={input.bam:q} out={output:q} \
+          samplereads={params.sample_reads} ref={params.reference:q} > {log:q} 2>&1
+        """
+
+
+rule dna_damage_split_reads:
+    input:
+        rules.dna_damage_subsample_bam.output,
+    output:
+        r1=temp(f"{WORKDIR}/dna_damage/{{sample}}/{{sample}}.R1.mpileup"),
+        r2=temp(f"{WORKDIR}/dna_damage/{{sample}}/{{sample}}.R2.mpileup"),
+        fq1=temp(f"{WORKDIR}/dna_damage/{{sample}}/{{sample}}.R1.fastq"),
+        fq2=temp(f"{WORKDIR}/dna_damage/{{sample}}/{{sample}}.R2.fastq"),
+    log:
+        f"{LOGDIR}/qc/{{sample}}/dna_damage_split.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/qc/{{sample}}/dna_damage_split.tsv",
+    threads: 2
+    resources:
+        mem_mb=16384,
+        runtime=1440,
+    params:
+        executable=POSTPROCESSING["software"]["split_mapped_reads"],
+        reference=repo_path(POSTPROCESSING["dna_damage"]["reference_fasta"]),
+        path_prefix=POSTPROCESSING["dna_damage"]["path_prefix"],
+        base_quality=POSTPROCESSING["dna_damage"]["base_quality"],
+        mapping_quality=POSTPROCESSING["dna_damage"]["mapping_quality"],
+    shell:
+        "export PATH={params.path_prefix:q}:$PATH; "
+        "{params.executable:q} -bam {input:q} -genome {params.reference:q} "
+        "-fq1 {output.fq1:q} -fq2 {output.fq2:q} -mpileup1 {output.r1:q} "
+        "-mpileup2 {output.r2:q} -Q {params.base_quality} -q {params.mapping_quality} "
+        "> {log:q} 2>&1"
+
+
+rule dna_damage_estimate:
+    input:
+        r1=rules.dna_damage_split_reads.output.r1,
+        r2=rules.dna_damage_split_reads.output.r2,
+    output:
+        table=f"{QC_DIR}/{{sample}}/{{sample}}.damage_estimate.tsv",
+        plot=f"{QC_DIR}/{{sample}}/{{sample}}.damage_estimate.png",
+    log:
+        f"{LOGDIR}/qc/{{sample}}/dna_damage_estimate.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/qc/{{sample}}/dna_damage_estimate.tsv",
+    threads: 1
+    resources:
+        mem_mb=8192,
+        runtime=240,
+    params:
+        estimator=POSTPROCESSING["software"]["estimate_damage"],
+        plotter=POSTPROCESSING["software"]["plot_damage"],
+        rscript=POSTPROCESSING["software"]["rscript"],
+        r_libs=POSTPROCESSING["dna_damage"]["r_libs"],
+        quality=POSTPROCESSING["dna_damage"]["estimator_quality"],
+        min_coverage=POSTPROCESSING["dna_damage"]["min_coverage"],
+        max_coverage=POSTPROCESSING["dna_damage"]["max_coverage"],
+        soft_masked=POSTPROCESSING["dna_damage"]["soft_masked"],
+        output_dir=lambda wildcards: f"{QC_DIR}/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        mkdir -p {params.output_dir:q}
+        export R_LIBS={params.r_libs:q}
+        {params.estimator:q} --mpileup1 {input.r1:q} --mpileup2 {input.r2:q} \
+          --id {wildcards.sample:q} --qualityscore {params.quality} \
+          --min_coverage_limit {params.min_coverage} --max_coverage_limit {params.max_coverage} \
+          --soft_masked {params.soft_masked} > {output.table:q} 2> {log:q}
+        {params.rscript:q} {params.plotter:q} {output.table:q} {output.plot:q} >> {log:q} 2>&1
+        """
+
+
+rule dna_damage_cohort_plot:
+    input:
+        expand(f"{QC_DIR}/{{sample}}/{{sample}}.damage_estimate.tsv", sample=SAMPLES),
+    output:
+        f"{QC_DIR}/DNA_Damage_Estimate_mqc.png",
+    log:
+        f"{LOGDIR}/qc/dna_damage_cohort.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/qc/dna_damage_cohort.tsv",
+    threads: 1
+    resources:
+        mem_mb=8192,
+        runtime=240,
+    params:
+        plotter=POSTPROCESSING["software"]["cohort_damage_plot"],
+        rscript=POSTPROCESSING["software"]["rscript"],
+        r_libs=POSTPROCESSING["dna_damage"]["r_libs"],
+        combined=f"{WORKDIR}/dna_damage/estimate.all_samples.tsv",
+    shell:
+        r"""
+        set -euo pipefail
+        mkdir -p $(dirname {params.combined:q})
+        cat {input:q} > {params.combined:q}
+        export R_LIBS={params.r_libs:q}
+        {params.rscript:q} {params.plotter:q} {params.combined:q} {output:q} > {log:q} 2>&1
+        """
+
+
+rule multiqc_sample:
+    input:
+        fastqc=rules.fastqc_raw.output.manifest,
+        fastqc_dir=rules.fastqc_raw.output.directory,
+        metrics=dragen_metric_paths,
+    output:
+        html=f"{QC_DIR}/{{sample}}/multiqc.html",
+        data=directory(f"{QC_DIR}/{{sample}}/multiqc_data"),
+    log:
+        f"{LOGDIR}/qc/{{sample}}/multiqc.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/qc/{{sample}}/multiqc.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 2
+    resources:
+        mem_mb=8192,
+        runtime=120,
+    params:
+        executable=POSTPROCESSING["software"]["multiqc"],
+        enabled=str(POSTPROCESSING_ENABLED and POSTPROCESSING["multiqc"]["enabled"]).lower(),
+        output_dir=lambda wildcards: f"{QC_DIR}/{wildcards.sample}",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "MultiQC is disabled." >&2; exit 2; fi
+        {params.executable:q} --force --outdir {params.output_dir:q} --filename multiqc.html \
+          {input.fastqc_dir:q} {input.metrics:q} > {log:q} 2>&1
+        """
+
+
+rule cfdna_sample_report:
+    input:
+        dragen=f"{QC_DIR}/{{sample}}/dragen.metrics.tsv",
+        annotation=report_annotation_input,
+        multiqc=report_multiqc_input,
+        fragmentomics=report_fragmentomics_input,
+        maf=report_maf_input,
+        damage=report_damage_input,
+    output:
+        tsv=f"{REPORT_DIR}/{{sample}}/cfdna_pipeline.summary.tsv",
+        html=f"{REPORT_DIR}/{{sample}}/cfdna_pipeline.report.html",
+    log:
+        f"{LOGDIR}/reports/{{sample}}/report.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/reports/{{sample}}/report.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "build_cfdna_report.py"),
+        annotation_arg=lambda wildcards, input: (
+            f"--variant-summary {shlex.quote(str(input.annotation[0]))}" if input.annotation else ""
+        ),
+        multiqc_arg=lambda wildcards, input: (
+            f"--multiqc {shlex.quote(str(input.multiqc[0]))}" if input.multiqc else ""
+        ),
+        fragmentomics_arg=lambda wildcards, input: (
+            f"--fragmentomics-summary {shlex.quote(str(input.fragmentomics[0]))}" if input.fragmentomics else ""
+        ),
+        maf_arg=lambda wildcards, input: (
+            f"--maf {shlex.quote(str(input.maf[0]))}" if input.maf else ""
+        ),
+        damage_arg=lambda wildcards, input: (
+            f"--damage-estimate {shlex.quote(str(input.damage[0]))}" if input.damage else ""
+        ),
+    shell:
+        "python {params.script:q} sample --sample {wildcards.sample:q} "
+        "--dragen-metrics {input.dragen:q} {params.annotation_arg} {params.multiqc_arg} "
+        "{params.fragmentomics_arg} {params.maf_arg} {params.damage_arg} "
+        "--output-tsv {output.tsv:q} --output-html {output.html:q} "
+        "> {log:q} 2>&1"
+
+
+rule cfdna_cohort_report:
+    input:
+        expand(f"{REPORT_DIR}/{{sample}}/cfdna_pipeline.summary.tsv", sample=SAMPLES),
+    output:
+        tsv=f"{REPORT_DIR}/cfdna_pipeline.all_samples.tsv",
+        html=f"{REPORT_DIR}/cfdna_pipeline.all_samples.html",
+    log:
+        f"{LOGDIR}/reports/cohort_report.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/reports/cohort_report.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=4096,
+        runtime=60,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "build_cfdna_report.py"),
+        input_args=lambda wildcards, input: " ".join(
+            f"--input {shlex.quote(str(path))}" for path in input
+        ),
+    shell:
+        "python {params.script:q} cohort {params.input_args} --output-tsv {output.tsv:q} "
+        "--output-html {output.html:q} > {log:q} 2>&1"
+
+
+rule stage_legacy_delivery_sample:
+    input:
+        bam=f"{OUTDIR}/dragen/{{sample}}/{{sample}}_tumor.bam",
+        bai=f"{OUTDIR}/dragen/{{sample}}/{{sample}}_tumor.bam.bai",
+        mapping=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.mapping_metrics.csv",
+        coverage=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.wgs_coverage_metrics.csv",
+        methyl=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.methyl_metrics.csv",
+        vc=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.vc_metrics.csv",
+        cnv=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.cnv_metrics.csv",
+        sv=f"{OUTDIR}/dragen/{{sample}}/{{sample}}.sv_metrics.csv",
+        variants=f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.vep.vcf.gz",
+        variants_index=f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.vep.vcf.gz.tbi",
+        maf=f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.hard-filtered.vep.maf",
+        damage=f"{QC_DIR}/{{sample}}/{{sample}}.damage_estimate.tsv",
+        report=f"{REPORT_DIR}/{{sample}}/cfdna_pipeline.report.html",
+    output:
+        f"{DELIVERY_WORKSPACE}/Sample_{{sample}}/.staged.ok",
+    log:
+        f"{LOGDIR}/delivery/{{sample}}/stage.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/delivery/{{sample}}/stage.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "stage_legacy_sample.py"),
+        workspace=DELIVERY_WORKSPACE,
+        enabled=str(DELIVERY["enabled"]).lower(),
+        file_args=lambda wildcards, input: " ".join(
+            [
+                f"--file {shlex.quote(str(input.bam))}={shlex.quote(wildcards.sample + '.bam')}",
+                f"--file {shlex.quote(str(input.bai))}={shlex.quote(wildcards.sample + '.bam.bai')}",
+                f"--file {shlex.quote(str(input.mapping))}={shlex.quote(wildcards.sample + '.mapping_metrics.csv')}",
+                f"--file {shlex.quote(str(input.coverage))}={shlex.quote(wildcards.sample + '.wgs_coverage_metrics.csv')}",
+                f"--file {shlex.quote(str(input.methyl))}={shlex.quote(wildcards.sample + '.methyl_metrics.csv')}",
+                f"--file {shlex.quote(str(input.vc))}={shlex.quote(wildcards.sample + '.vc_metrics.csv')}",
+                f"--file {shlex.quote(str(input.cnv))}={shlex.quote(wildcards.sample + '.cnv_metrics.csv')}",
+                f"--file {shlex.quote(str(input.sv))}={shlex.quote(wildcards.sample + '.sv_metrics.csv')}",
+                f"--file {shlex.quote(str(input.variants))}={shlex.quote(wildcards.sample + '.hard-filtered.vep.vcf.gz')}",
+                f"--file {shlex.quote(str(input.variants_index))}={shlex.quote(wildcards.sample + '.hard-filtered.vep.vcf.gz.tbi')}",
+                f"--file {shlex.quote(str(input.maf))}={shlex.quote(wildcards.sample + '.hard-filtered.vep.maf')}",
+                f"--file {shlex.quote(str(input.damage))}={shlex.quote(wildcards.sample + '_estimate.txt')}",
+                f"--file {shlex.quote(str(input.report))}={shlex.quote(wildcards.sample + '.cfdna.report.html')}",
+            ]
+        ),
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "Production delivery is disabled." >&2; exit 2; fi
+        python {params.script:q} --sample {wildcards.sample:q} --workspace {params.workspace:q} \
+          {params.file_args} --marker {output:q} > {log:q} 2>&1
+        """
+
+
+rule institutional_sequencing_report:
+    input:
+        metadata=delivery_path("metadata_file"),
+        unaligned=delivery_path("unaligned_dir"),
+        staged=expand(f"{DELIVERY_WORKSPACE}/Sample_{{sample}}/.staged.ok", sample=SAMPLES),
+    output:
+        f"{DELIVERY_DIR}/{DELIVERY_PROJECT}_{DELIVERY_FLOWCELL}.xlsx",
+    log:
+        f"{LOGDIR}/delivery/institutional_report.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/delivery/institutional_report.tsv",
+    threads: 1
+    resources:
+        mem_mb=8192,
+        runtime=240,
+    params:
+        executable=DELIVERY["software"]["generate_reports"],
+        enabled=str(DELIVERY["enabled"] and DELIVERY["institutional_report"] and DELIVERY["allow_external_side_effects"]).lower(),
+        output_dir=DELIVERY_DIR,
+        flowcell=DELIVERY_FLOWCELL,
+        project_descriptor="+".join(str(DELIVERY_METADATA.get(key) or "UNCONFIGURED") for key in ("pi_name", "csas", "date")),
+        run=DELIVERY_RUN,
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "External delivery actions are not enabled." >&2; exit 2; fi
+        mkdir -p {params.output_dir:q}
+        cd {params.output_dir:q}
+        perl {params.executable:q} -flowcell {params.flowcell:q} -p {params.project_descriptor:q} \
+          -s 2 -u {input.unaligned:q} -f {params.run:q} -r 1 -e 2 -m 1 -software Dragen \
+          > {log:q} 2>&1
+        test -s {output:q}
+        """
+
+
+rule institutional_dragen_reports:
+    input:
+        sequencing=rules.institutional_sequencing_report.output,
+        metadata=delivery_path("metadata_file"),
+        unaligned=delivery_path("unaligned_dir"),
+        staged=expand(f"{DELIVERY_WORKSPACE}/Sample_{{sample}}/.staged.ok", sample=SAMPLES),
+    output:
+        excel=f"{DELIVERY_DIR}/{DELIVERY_PROJECT}_{DELIVERY_FLOWCELL}_dragen.xlsx",
+        word=f"{DELIVERY_DIR}/{DELIVERY_PROJECT}_{DELIVERY_FLOWCELL}_dragen.docx",
+        email=f"{DELIVERY_DIR}/{DELIVERY_PROJECT}_{DELIVERY_FLOWCELL}_dragen_email.docx",
+    log:
+        f"{LOGDIR}/delivery/dragen_reports.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/delivery/dragen_reports.tsv",
+    threads: 1
+    resources:
+        mem_mb=16384,
+        runtime=480,
+    params:
+        report=DELIVERY["software"]["dragen_report"],
+        word=DELIVERY["software"]["word_report"],
+        enabled=str(DELIVERY["enabled"] and DELIVERY["institutional_report"] and DELIVERY["allow_external_side_effects"]).lower(),
+        project=DELIVERY_PROJECT,
+        run=DELIVERY_RUN,
+        workspace=DELIVERY_WORKSPACE,
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "External delivery actions are not enabled." >&2; exit 2; fi
+        {params.report:q} -pipe gdna -m {input.metadata:q} -p {params.workspace:q} \
+          -uf {input.unaligned:q} -o {output.excel:q} > {log:q} 2>&1
+        {params.word:q} -i {output.excel:q} -r {params.run:q} -p {params.project:q} \
+          -af {params.workspace:q} -o {output.word:q} >> {log:q} 2>&1
+        test -s {output.email:q}
+        """
+
+
+rule stage_legacy_delivery_project:
+    input:
+        sequencing=rules.institutional_sequencing_report.output,
+        reports=rules.institutional_dragen_reports.output,
+        cohort=f"{REPORT_DIR}/cfdna_pipeline.all_samples.html",
+        damage=f"{QC_DIR}/DNA_Damage_Estimate_mqc.png",
+    output:
+        f"{DELIVERY_WORKSPACE}/.project_staged.ok",
+    log:
+        f"{LOGDIR}/delivery/project_stage.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/delivery/project_stage.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=30,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "stage_legacy_project.py"),
+        workspace=DELIVERY_WORKSPACE,
+        file_args=lambda wildcards, input: " ".join(f"--file {shlex.quote(str(path))}" for path in input),
+    shell:
+        "python {params.script:q} --workspace {params.workspace:q} {params.file_args} "
+        "--marker {output:q} > {log:q} 2>&1"
+
+
+rule dme_register_analysis:
+    input:
+        metadata=delivery_path("metadata_file"),
+        reports=rules.institutional_dragen_reports.output,
+        staged=rules.stage_legacy_delivery_project.output,
+    output:
+        marker=f"{DELIVERY_DIR}/dme_registration.complete.txt",
+        check=f"{WORKDIR}/delivery/{DELIVERY_PROJECT}_analysisFileList_dme_check.txt",
+    log:
+        f"{LOGDIR}/delivery/dme_registration.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/delivery/dme_registration.tsv",
+    threads: 1
+    resources:
+        mem_mb=8192,
+        runtime=1440,
+    params:
+        executable=DELIVERY["software"]["meta2json"],
+        enabled=str(DELIVERY["enabled"] and DELIVERY["dme_registration"] and DELIVERY["allow_external_side_effects"]).lower(),
+        parent=str(Path(DELIVERY_WORKSPACE).parent),
+        project=DELIVERY_PROJECT,
+        run=DELIVERY_RUN,
+        bash_name=f"dm_register_directory_{DELIVERY_PROJECT}_analysisFileList.sh",
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "DME registration is not enabled." >&2; exit 2; fi
+        cd {params.parent:q}
+        {params.executable:q} -m {input.metadata:q} -af {params.project:q} -r {params.run:q} \
+          -bn {params.bash_name:q} > {log:q} 2>&1
+        test -s {output.check:q}
+        printf 'DME registration completed for %s\n' {params.project:q} > {output.marker:q}
+        """
+
+
+rule archive_delivery_reports:
+    input:
+        sequencing=rules.institutional_sequencing_report.output,
+        reports=rules.institutional_dragen_reports.output,
+        cohort=f"{REPORT_DIR}/cfdna_pipeline.all_samples.html",
+        damage=f"{QC_DIR}/DNA_Damage_Estimate_mqc.png",
+        run_info=delivery_path("run_info_xml"),
+        run_parameters=delivery_path("run_parameters_xml"),
+    output:
+        f"{DELIVERY_DIR}/archive_copy.complete.txt",
+    log:
+        f"{LOGDIR}/delivery/archive_copy.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/delivery/archive_copy.tsv",
+    conda:
+        "envs/postprocessing.yaml"
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=120,
+    params:
+        script=str(WORKFLOW_DIR / "scripts" / "archive_delivery.py"),
+        enabled=str(DELIVERY["enabled"] and DELIVERY["archive_copy"] and DELIVERY["allow_external_side_effects"]).lower(),
+        archive_dir=str(Path(delivery_path("archive_root")) / DELIVERY_RUN / DELIVERY_PROJECT),
+        file_args=lambda wildcards, input: " ".join(f"--file {shlex.quote(str(path))}" for path in input),
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "Archive copy is not enabled." >&2; exit 2; fi
+        python {params.script:q} --archive-dir {params.archive_dir:q} {params.file_args} \
+          --marker {output:q} > {log:q} 2>&1
+        """
+
+
+rule send_delivery_email:
+    input:
+        archive=f"{DELIVERY_DIR}/archive_copy.complete.txt",
+        dme=f"{DELIVERY_DIR}/dme_registration.complete.txt",
+    output:
+        f"{DELIVERY_DIR}/email.complete.txt",
+    log:
+        f"{LOGDIR}/delivery/email.log",
+    benchmark:
+        f"{LOGDIR}/benchmarks/delivery/email.tsv",
+    threads: 1
+    resources:
+        mem_mb=1024,
+        runtime=15,
+    params:
+        executable=DELIVERY["software"]["sendmail"],
+        enabled=str(DELIVERY["enabled"] and DELIVERY["email"] and DELIVERY["allow_external_side_effects"]).lower(),
+        analysis=DELIVERY_WORKSPACE,
+    shell:
+        r"""
+        set -euo pipefail
+        if [[ {params.enabled:q} != "true" ]]; then echo "Delivery email is not enabled." >&2; exit 2; fi
+        python {params.executable:q} Yes {params.analysis:q} > {log:q} 2>&1
+        printf 'Success email sent for %s\n' {params.analysis:q} > {output:q}
+        """
+
+
+rule production_delivery:
+    input:
+        delivery_targets
+
+
+rule postprocessing_test:
+    input:
+        lambda wildcards: postprocessing_test_outputs(TEST_SAMPLE)
+
+
+localrules: all, validate_inputs, write_sample_fastq_list, dragen_test, \
+    summarize_fragment_length, summarize_delfi, summarize_end_motifs, \
+    fragmentomics_summary, fragmentomics_all_samples, fragmentomics_test, \
+    summarize_dragen_qc, summarize_annotated_variants, cfdna_sample_report, \
+    cfdna_cohort_report, stage_legacy_delivery_sample, stage_legacy_delivery_project, \
+    production_delivery, \
+    postprocessing_test

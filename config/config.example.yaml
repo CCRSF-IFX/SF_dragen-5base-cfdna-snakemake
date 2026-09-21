@@ -1,0 +1,252 @@
+# Step-4 production-command configuration template.
+# Copy to config/config.yaml and replace placeholders with verified site paths.
+
+project:
+  name: "dragen_5base_cfdna_dev"
+  outdir: "results"
+  logdir: "logs"
+  workdir: "work"
+
+samples:
+  # This manifest, never contrast.csv, is the authoritative sample source.
+  # The committed example keeps a new clone inspectable. In config/config.yaml,
+  # replace it with an ignored site-local DRAGEN-format FASTQ list.
+  fastq_list: "config/samples.example.csv"
+
+assay:
+  organism: "human"
+  reference_build: "GRCh38"
+  sequencing_scope: "wgs"
+  molecule: "cfdna"
+  chemistry: "illumina_5base"
+
+analysis:
+  # The current dataset has no true matched normals.
+  somatic_mode: "tumor_only"
+  methylation: true
+  small_variants: true
+  cnv: true
+  sv: true
+  annotation: true
+
+execution:
+  # Keep false until the explicitly authorized single-sample Step 5 run.
+  enable_dragen: false
+
+testing:
+  # Must be an ID found in samples.fastq_list. Replace this example in the
+  # site-local config before inspecting or running a real sample.
+  sample: "example_sample"
+
+dragen:
+  version: "4.5.4"
+  executable: "/opt/dragen/4.5.4/bin/dragen"
+  reference_dir: "/path/to/GRCh38/linear_5base_hash_table"
+  # Use an existing writable scratch-analysis root; {sample} is appended by the
+  # workflow. Do not point this at FASTQs, references, results, or `/staging`.
+  intermediate_dir: "/path/to/writable/scratch-analysis/dragen_5base_cfdna_snakemake"
+
+reference:
+  fasta: "/path/to/GRCh38.fa"
+
+resources:
+  snv_systematic_noise: "/path/to/WGS_hg38_systematic_noise.snv.bed.gz"
+  sv_systematic_noise: "/path/to/WGS_hg38_systematic_noise.sv.bedpe.gz"
+  cnv_population_b_allele_vcf: "/path/to/hg38_population_b_allele.vcf.gz"
+  variant_annotation_data: "/path/to/nirvana/GRCh38"
+
+  # Deliberately unused by the initial production command. A future validated
+  # workflow may opt in explicitly; do not infer them from legacy defaults.
+  contamination_vcf: null
+  panel_of_normals: null
+  somatic_hotspots: null
+
+# Optional per-sample cfDNA fragmentomics. Disabled by default so the normal
+# pipeline target never launches FinaleToolkit across the cohort.
+fragmentomics:
+  enabled: false
+  software:
+    executable: "finaletoolkit"
+    version: "1.1.0"
+
+  min_fragment_length: 30
+  max_fragment_length: 500
+
+  fragment_length:
+    enabled: true
+    min_mapq: 30
+    bin_size: 1
+
+  delfi:
+    enabled: true
+    min_mapq: 30
+    bin_size: 100000
+    merge_size: 5000000
+    gc_correct: true
+    merge_bins: true
+    # FinaleToolkit's remove_nocov coordinates are hg19-specific.
+    remove_nocov: false
+    short_min: 100
+    short_max: 150
+    long_min: 151
+    long_max: 220
+
+  end_motifs:
+    enabled: true
+    min_mapq: 20
+    kmer_length: 4
+    min_length: 50
+
+  wps:
+    enabled: true
+    min_mapq: 30
+    min_length: 120
+    max_length: 180
+    window_size: 120
+    interval_size: 5000
+
+  # A sample override may point fragmentomics at any final coordinate-sorted,
+  # indexed BAM. Otherwise the current DRAGEN output naming is used.
+  bam_inputs:
+    bam_template: null
+    bai_template: null
+    overrides: {}
+
+  resources:
+    reference_fasta: "/path/to/GRCh38.fa"
+    # FinaleToolkit 1.1.0 accepts FASTA; 2bit remains configurable for sites
+    # that maintain one but is not required by these rules.
+    reference_2bit: null
+    chrom_sizes: "resources/fragmentomics/grch38.primary.chrom.sizes"
+    autosome_chrom_sizes: "resources/fragmentomics/grch38.autosomes.chrom.sizes"
+    delfi_bins: "resources/fragmentomics/grch38.autosomes.100kb.bed"
+    blacklist: "/path/to/hg38-blacklist.v2.bed.gz"
+    # FinaleToolkit's bundled GRCh38 gap/centromere/telomere identifier.
+    gap: "GRCh38"
+    tss_bed: "resources/fragmentomics/gencode.v29.primary_gene_tss.bed"
+
+# Optional UXM reference-based tissue-of-origin deconvolution. The first rule
+# converts each DRAGEN methylation BAM to a PAT with the XM/XG-aware converter;
+# the second jointly deconvolves the configured PAT cohort. Disabled by default.
+uxm:
+  enabled: false
+  # null means every sample in the authoritative FASTQ manifest. During
+  # development, use a one-item list before considering cohort scale-out.
+  samples: null
+
+  # A sample override may point at an existing complete, indexed DRAGEN BAM.
+  # Otherwise the normal results/dragen/{sample}/{sample}_tumor.bam is used.
+  bam_inputs:
+    bam_template: null
+    bai_template: null
+    overrides: {}
+
+  converter:
+    script: "scripts/dragen_bam2pat.py"
+    mapq: 10
+    # Exclude unmapped, secondary, QC-fail, duplicate, and supplementary reads.
+    exclude_flags: 3844
+    min_cpg: 1
+
+  software:
+    uxm_executable: "/path/to/UXM_deconv/uxm"
+    uxm_version: "0.1.0"
+    wgbs_tools_dir: "/path/to/wgbs_tools"
+    wgbs_tools_version: "0.3.0"
+
+  resources:
+    cpg_bed: "/path/to/wgbs_tools/references/dragen_hg38/CpG.bed.gz"
+    reference_fasta: "/path/to/hg38Dragen.fa"
+    atlas: "/path/to/UXM_deconv/supplemental/Atlas.U250.l4.hg38.full.tsv"
+
+  deconvolution:
+    threads: 36
+    # Atlas.U250.l4 uses four-CpG homogeneous fragments.
+    read_length: 4
+    memoization_dir: "work/uxm/memoization"
+    verbose: true
+    force: false
+    debug: false
+
+# Optional legacy-compatible production postprocessing. VEP 98 is retained
+# deliberately for result continuity; its exact cache and reference are explicit.
+postprocessing:
+  enabled: false
+  fastqc:
+    enabled: true
+    kmers: 5
+  annotation:
+    enabled: true
+    backend: "vep98"
+    pass_filter: "PASS"
+    vep98:
+      cache_version: 98
+      cache_dir: "/path/to/VEP/cache"
+      fasta: "/path/to/VEP/homo_sapiens/98_GRCh38/Homo_sapiens.GRCh38.dna.primary_assembly.fasta"
+      species: "homo_sapiens"
+      assembly: "GRCh38"
+      engine_version: "site-pinned"
+      path_prefix: "/path/to/vep/bin:/path/to/htslib/bin"
+  vcf2maf:
+    enabled: true
+  dna_damage:
+    enabled: true
+    sample_reads: 5000000
+    base_quality: 0
+    mapping_quality: 10
+    estimator_quality: 30
+    min_coverage: 1
+    max_coverage: 100
+    soft_masked: 1
+    reference_fasta: "/path/to/hg38Dragen_v3.10.fa"
+    r_libs: "/path/to/R/library"
+    path_prefix: "/path/to/sambamba/bin:/path/to/samtools/bin"
+  multiqc:
+    enabled: true
+  report:
+    enabled: true
+    include_fragmentomics_when_enabled: true
+  software:
+    fastqc: "fastqc"
+    bcftools: "bcftools"
+    bgzip: "bgzip"
+    tabix: "tabix"
+    multiqc: "multiqc"
+    vep: "/path/to/vep"
+    vcf2maf: "/path/to/vcf2maf.pl"
+    bbtools_reformat: "/path/to/bbmap/reformat.sh"
+    split_mapped_reads: "/path/to/Damage-estimator/split_mapped_reads2.pl"
+    estimate_damage: "/path/to/Damage-estimator/estimate_damage.pl"
+    plot_damage: "/path/to/Damage-estimator/plot_damage.R"
+    cohort_damage_plot: "/path/to/damageEstimatePlot.R"
+    rscript: "Rscript"
+
+# Delivery actions are separate from computation because DME registration,
+# institutional email, and archive copy mutate external systems. They fail
+# closed unless both switches are true and the production_delivery target is
+# explicitly requested. No contrast metadata is accepted here.
+delivery:
+  enabled: false
+  allow_external_side_effects: false
+  institutional_report: true
+  dme_registration: true
+  email: true
+  archive_copy: true
+  metadata:
+    project_name: null
+    run_name: null
+    flowcell: null
+    pi_name: null
+    csas: null
+    date: null
+    metadata_file: null
+    unaligned_dir: null
+    run_info_xml: null
+    run_parameters_xml: null
+    archive_root: "/path/to/institutional/report_archive"
+  software:
+    generate_reports: "/path/to/run_GenerateAllReports.pl"
+    dragen_report: "/path/to/run_report_dragen.py"
+    word_report: "/path/to/run_wordreport_dragen.py"
+    meta2json: "/path/to/run_meta2json_dragen.py"
+    sendmail: "/path/to/sendmail.py"
