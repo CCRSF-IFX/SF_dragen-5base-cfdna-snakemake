@@ -228,8 +228,6 @@ rules that declare a Conda environment.
 
 ## Scientific and operational boundaries
 
-- Tumor-only variant records are not proof of acquired somatic variation,
-  cancer status, or clinical significance.
 - The development data contain no true matched normal samples. Synthetic pair
   labels must never drive biological interpretation.
 - Fragmentomic measurements from 5-base BAMs require assay-specific controls
@@ -238,9 +236,6 @@ rules that declare a Conda environment.
 - Reference-derived end motifs describe reference sequence at aligned fragment
   endpoints. Methylation calls remain a separate DRAGEN output layer.
 - UXM proportion-sum checks establish file structure, not biological validity.
-- A generated DAG, printed command, or partial output directory is not a
-  completed production run. Confirm scheduler records, logs, every declared
-  output/index, and a no-op dry-run before calling a sample complete.
 
 ## Repository layout
 
@@ -262,10 +257,6 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for design details and
 [`CONTRIBUTING.md`](CONTRIBUTING.md) before changing workflow behavior.
 
 ## Data and licensing
-
-Never commit FASTQs, BAMs, VCFs, sample identifiers, production configuration,
-credentials, or institution-specific paths. Site-local configuration and the
-authoritative production manifest belong only in ignored files.
 
 DRAGEN is commercial software and is not distributed here. External tools and
 reference resources retain their own licenses and citation requirements. This
