@@ -9,7 +9,7 @@ Optional branches add fragmentomics, UXM tissue-of-origin deconvolution,
 QC/annotation/reporting, and explicitly gated institutional delivery.
 
 > **Development status:** command construction, configuration validation, and
-> 36 pure-Python unit tests are verified on the target Linux host. The first
+> pure-Python unit tests cover the developed workflow. The first
 > real DRAGEN sample run has not yet been verified as complete, and optional
 > branches still require module-specific real-data validation. This workflow is
 > not clinically validated. DRAGEN execution is disabled by default.
@@ -221,8 +221,20 @@ PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -v
 python -m compileall -q workflow scripts tests
 ```
 
-GitHub Actions runs the same checks with Python 3.11. The locked orchestration
-environment is separate from module-specific Conda environments under
+GitHub Actions runs the same checks with Python 3.11 and tests the
+main entry points with the locked orchestration dependencies:
+
+```bash
+python tests/smoke_dag.py
+```
+
+This smoke test generates two synthetic FASTQ pairs in a temporary directory,
+runs the default input validation, and dry-runs the DRAGEN target to verify
+that exactly the designated sample is selected. It does not run DRAGEN or
+validate any biological outputs. No repository-local configuration or project
+inputs are read or overwritten.
+
+The locked orchestration environment is separate from module-specific Conda environments under
 `workflow/envs/`; use `--software-deployment-method conda` when executing
 rules that declare a Conda environment.
 
